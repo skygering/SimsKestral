@@ -106,7 +106,7 @@ def band_metrics(f, Pxx, frange):
     Aeq_band = np.sqrt(2.0) * np.sqrt(max(var_band, 0.0))
     return fpk, Aeq_band
 
-def worst_case_amplitude(t, x, t_start=800, t_end=1000):
+def max_excursion_from_mean(t, x, t_start=800, t_end=1000):
     m = (t >= t_start) & (t <= t_end)
     if np.sum(m) < 2:
         return np.nan
@@ -161,7 +161,7 @@ def compute_ct(Fxh, rho, A, Uref, yaw, tilt):
         return np.full_like(Fxh, np.nan, dtype=float)
     return Fxh / den
 
-def compute_ct_prime(model_Ct, Ct, yaw, tilt):
+def compute_umm_ct_prime(model_Ct, Ct, yaw, tilt):
     Ct = np.asarray(Ct, dtype=float)
     yaw = np.asarray(yaw, dtype=float)
     tilt = np.asarray(tilt, dtype=float)
@@ -376,8 +376,8 @@ def run_analysis(
             metrics["v_A_from_x_A"].append(x_A * 2 * np.pi * x_f)
             
             # worst-case amplitudes
-            metrics["x_A_wc"].append(worst_case_amplitude(t, x, 800, 1000))
-            metrics["v_A_wc"].append(worst_case_amplitude(t, v, 800, 1000))
+            metrics["x_A_wc"].append(max_excursion_from_mean(t, x, 800, 1000))
+            metrics["v_A_wc"].append(max_excursion_from_mean(t, v, 800, 1000))
             
 
             # ---- CT/CT' time series ----
@@ -396,7 +396,7 @@ def run_analysis(
                 tilt_rad = np.deg2rad(tilt_deg)
 
                 Ct = compute_ct(Fxh, rho=rho, A=A, Uref=Uref, yaw = yaw_rad, tilt = tilt_rad)
-                Ct_p = compute_ct_prime(model_Ct, Ct_ref, yaw_rad, tilt_rad)
+                Ct_p = compute_umm_ct_prime(model_Ct, Ct_ref, yaw_rad, tilt_rad)
 
                 ct_all.append(Ct)
                 ctp_all.append(Ct_p)

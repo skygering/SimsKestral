@@ -2,35 +2,33 @@ import os
 import numpy as np
 import pandas as pd
 import scipy.signal as ssig
-import warnings
 from tqdm import tqdm
-from UnifiedMomentumModel import Momentum as UMM
 from collections import defaultdict
-import fetch_data
 from joblib import Parallel, delayed
-import multiprocessing as mp
-import matplotlib.pyplot as plt
 from dataclasses import dataclass, replace
 from typing import Optional
-from time import sleep
-from ct_fast import (
-    CTPrimeCache, compute_ct, compute_ct_prime,
-    eval_ctprime_cached_array,
-    analyze_ct_ctprime_for_seed,
-    reduce_ct_phase_ensemble, reduce_ct_seed_ensemble,
-    save_phase_debug_plots
-)
 import pickle
 import time
+from pathlib import Path
 
-# =========================================
-# U-BATCH ANALYSIS VERSION
-# Key ideas:
-# 1) preload all cases for ONE U at a time
-# 2) run all configs against that preload
-# 3) keep memory bounded to one-U slice
-# 4) write outputs once in driver
-# =========================================
+import matplotlib.pyplot as plt
+
+from UnifiedMomentumModel import Momentum as UMM
+from MITRotor import BEM, IEA15MW, BEMGeometry
+from MITRotor.Momentum import UnifiedMomentumLUT
+
+import fetch_data
+import plot_fast
+from ct_fast import (
+    compute_ct, compute_umm_ct_prime, compute_bem_ct_prime,
+    eval_umm_ctprime_cached_array, eval_bem_ctprime_cached_array,
+    analyze_ct_ctprime_for_seed,
+    reduce_ct_phase_ensemble, reduce_ct_seed_ensemble,
+)
+from plot_fast import (
+    save_phase_debug_plots, save_phase_debug_plots_controller
+)
+
 
 @dataclass(frozen=True)
 class AnalysisCfg:
@@ -46,13 +44,15 @@ class AnalysisCfg:
     f2: float = 1.0
     psd_plot_mode: str = "mean"     # "mean" or "seed"
     include_vel_in_plot: bool = False
-    ct_cache_decimals: int = 5
+    ct_cache_decimals: int = 4
     phase_bins: int = 10
     min_cycles_for_phase: int = 8
-    peakprominence_scale: float = 0.25
-    peakmin_separation_frac: float = 0.5
-    cycle_period_tol_frac: float = 0.35
+    min_excursion_std: float = 0.6
+    period_tol_frac: float = 0.25
+    trough_midpoint_tol_frac: float = 0.2
     save_phase_debug: bool = False
+    phase_plot_mode: str = "mean"      # "mean" or "cycles"
+    phase_cycle_cmap: str = "viridis"
 
     def __post_init__(self):
         vm = self.vel_method.lower()
@@ -79,139 +79,19 @@ class AnalysisCfg:
             if self.sg_poly < 1:
                 raise ValueError("sg_poly should be >= 1")
 
+        ppm = self.phase_plot_mode.lower()
+        object.__setattr__(self, "phase_plot_mode", ppm)
+        if ppm not in {"mean", "cycles"}:
+            raise ValueError("phase_plot_mode must be 'mean' or 'cycles'")
 
-# ----------------------------
-# Signal helpers
-# ----------------------------
-def build_displacement(data, hub):
-    t = np.asarray(data["Time"], dtype=float)
-    pitch_deg = np.asarray(data["PtfmPitch"], dtype=float)
-    # pitch = 0
-    surge = np.asarray(data["PtfmSurge"], dtype=float)
-    # surge = 0
-    x = surge + hub * np.sin(np.deg2rad(pitch_deg))
-    return t, x
-
-
-def calc_velocity(t, x, method="savgol", window=201, poly=3):
-    dt = float(np.mean(np.diff(t)))
-
-    if method == "gradient":
-        return np.gradient(x, dt, edge_order=2)
-
-    if method == "savgol":
-        w = min(int(window), len(x) - (1 - len(x) % 2))
-        if w < 5:
-            warnings.warn(f"Window too small for savgol (w={w}); using gradient.")
-            return np.gradient(x, dt, edge_order=2)
-        if w % 2 == 0:
-            w -= 1
-        p = min(int(poly), w - 2)
-        if p < 1:
-            warnings.warn(f"Invalid savgol poly after clipping (p={p}); using gradient.")
-            return np.gradient(x, dt, edge_order=2)
-
-        return ssig.savgol_filter(
-            x, window_length=w, polyorder=p, deriv=1, delta=dt, mode="interp"
-        )
-
-    warnings.warn(f"Unknown method '{method}'; using gradient.")
-    return np.gradient(x, dt, edge_order=2)
-
-
-# ----------------------------
-# PSD helpers
-# ----------------------------
-def fft_psd_density(t, x):
-    dt = float(np.mean(np.diff(t)))
-    fs = 1.0 / dt
-    n = len(x)
-
-    X = np.fft.rfft(x - np.mean(x))
-    f = np.fft.rfftfreq(n, d=dt)
-
-    psd = (1.0 / (fs * n)) * np.abs(X) ** 2
-    if n % 2 == 0:
-        psd[1:-1] *= 2.0
-    else:
-        psd[1:] *= 2.0
-    return f, psd
-
-
-def welch_psd_density(t, x, nperseg=8192, overlap_frac=0.5):
-    dt = float(np.mean(np.diff(t)))
-    fs = 1.0 / dt
-
-    nperseg_eff = min(int(nperseg), len(x))
-    if nperseg_eff < 8:
-        return np.array([np.nan]), np.array([np.nan])
-
-    noverlap_eff = int(float(overlap_frac) * nperseg_eff)
-    noverlap_eff = min(noverlap_eff, nperseg_eff - 1)
-
-    # NOTE: no detrend here (per your preference)
-    f, psd = ssig.welch(
-        x,
-        fs=fs,
-        window="hann",
-        nperseg=nperseg_eff,
-        noverlap=noverlap_eff,
-        scaling="density",
-        detrend = "constant"
-    )
-    return f, psd
-
-
-def band_metrics(f, Pxx, frange):
-    m = (f >= frange[0]) & (f <= frange[1])
-    if np.sum(m) < 2:
-        return np.nan, np.nan
-    fb = f[m]
-    pb = Pxx[m]
-    fpk = float(fb[np.argmax(pb)])
-    var_band = float(np.trapezoid(pb, fb))
-    Aeq = np.sqrt(2.0) * np.sqrt(max(var_band, 0.0))
-    return fpk, Aeq
-
-
-# def worst_case_amplitude(t, x, t_start=800, t_end=1000):
-#     m = (t >= t_start) & (t <= t_end)
-#     if np.sum(m) < 2:
-#         return np.nan
-#     xx = x[m]
-#     return (np.max(xx) - np.min(xx)) / 2
-
-def worst_case_amplitude(t, x, t_start=800, t_end=1000):
-    m = (t >= t_start) & (t <= t_end)
-    if np.sum(m) < 2:
-        return np.nan
-    xx = x[m]
-    mean_x = np.mean(xx)
-    return np.max(np.abs(xx - mean_x))
-
-
-def nanmean_std(a):
-    a = np.asarray(a, dtype=float)
-    a = a[np.isfinite(a)]
-    n = a.size
-    if n == 0:
-        return np.nan, np.nan, 0
-    if n == 1:
-        return float(a[0]), np.nan, 1
-    return float(np.mean(a)), float(np.std(a, ddof=1)), n
-
-
-def pooled_nanmean_std(series_list):
-    if len(series_list) == 0:
-        return np.nan, np.nan, 0
-    y = np.concatenate(
-        [np.asarray(s, dtype=float).ravel() for s in series_list if s is not None and len(s) > 0]
-    )
-    return nanmean_std(y)
-
-# ----------------------------
-# Preload once per U
-# ----------------------------
+# =========================================
+# U-BATCH ANALYSIS VERSION
+# Key ideas:
+# 1) preload all cases for ONE U at a time
+# 2) run all configs against that preload
+# 3) keep memory bounded to one-U slice
+# 4) write outputs once in driver
+# =========================================
 def preload_cases_for_u(
     cases_u,
     fetch_data,
@@ -222,17 +102,13 @@ def preload_cases_for_u(
     Load each outfile once for this U-slice.
     Store raw (post-time-window) arrays; detrending is applied per-config later.
     """
-    HUB = fetch_data.HUB
-    load_outfile = fetch_data.load_outfile
-    data_path = fetch_data.DATA_PATH
-
     cache = {}
     for row in tqdm(cases_u.itertuples(index=False), total=len(cases_u), desc="Preloading U-slice"):
         case_name = row.case_name
-        file = os.path.join(data_path, "outfiles", f"{case_name}.out")
-        data = load_outfile(file)
+        file = os.path.join(fetch_data.DATA_PATH, "outfiles", f"{case_name}.out")
+        data = fetch_data.load_outfile(file)
 
-        t_all, x_all = build_displacement(data, HUB)
+        t_all, x_all = fetch_data.build_displacement(data, fetch_data.HUB)
         m = t_all > t_analyze_start
 
         item = {
@@ -242,9 +118,15 @@ def preload_cases_for_u(
 
         if do_ct_calcs:
             item["Fxh"] = data["RtFldFxh"].to_numpy(dtype=float)[m]
-            # item["Ct_ref"] = data["RtFldCt"].to_numpy(dtype=float)[m]
+            item["RtVAvgxh"] = data["RtVAvgxh"].to_numpy(dtype=float)[m]   
+            item["RtFldCt"] = data["RtFldCt"].to_numpy(dtype=float)[m]
             item["yaw"] = np.deg2rad(data["PtfmYaw"].to_numpy(dtype=float)[m])
             item["tilt"] = np.deg2rad(data["PtfmPitch"].to_numpy(dtype=float)[m])
+
+            item["bldp1"] = np.deg2rad(data["BldPitch1"].to_numpy(dtype=float)[m])
+            item["bldp2"] = np.deg2rad(data["BldPitch2"].to_numpy(dtype=float)[m])
+            item["bldp3"] = np.deg2rad(data["BldPitch3"].to_numpy(dtype=float)[m])
+            item["rot_speed"] = data["RotSpeed"].to_numpy(dtype=float)[m] * 2*np.pi / 60.0 # rpm -> rad/s
 
         cache[case_name] = item
 
@@ -259,34 +141,36 @@ def run_one_config_on_u_cache(
     cfg,
     do_ct_calcs=False,
     collect_traces=False,
+    model_Ct = None,
+    model_BEM = None,
 ):
-    rho = 1.225
-    D = 240.0
-    A = np.pi * (D ** 2) / 4.0
-
-    model_Ct = UMM.ThrustBasedUnified() if do_ct_calcs else None
-    ctp_cache = (
-        CTPrimeCache(model_Ct, ndigits=getattr(cfg, "ct_cache_decimals", 5))
-        if do_ct_calcs else None
-    )
-
+    # create caches and vectors needed to store results for output and plotting
     summary_rows = []
     ct_rows = []
     ct_seed_rows = []
     ct_phase_rows = []
 
+    if do_ct_calcs:
+        umm_ctp_cache = fetch_data.QuantizedModelCache(model_Ct, ndigits=getattr(cfg, "ct_cache_decimals", 4))
+        bem_ctp_cache = fetch_data.QuantizedModelCache(model_BEM, ndigits=getattr(cfg, "ct_cache_decimals", 4))
+    else:
+        umm_ctp_cache, bem_ctp_cache = None, None
+
     trace_payload = defaultdict(lambda: {"psd": [], "savgol_vel": []})
 
+    # sweep over each sea state to get needed data
     for (U, Hs, Tp), g in cases_u.groupby(["HWindSpeed", "WaveHs", "WaveTp"], sort=True):
+        # amplitude and frequency metrics
         metrics = {
             "x_f": [], "x_A": [],
             "v_f": [], "v_A": [],
             "v_A_from_x_A": [],
             "x_A_wc": [], "v_A_wc": [],
         }
+        # ct metrics
+        ct_all, ctp_all, rtfld_all = [], [], []
 
-        ct_all, ctp_all = [], []
-
+        # for seed in sea state (should be six of them)
         for row in g.itertuples(index=False):
             case_name = row.case_name
             item = u_cache[case_name]
@@ -296,7 +180,7 @@ def run_one_config_on_u_cache(
             if cfg.detrend:
                 x = ssig.detrend(x, type="linear")
 
-            v = calc_velocity(
+            v = fetch_data.calc_velocity(
                 t, x,
                 method=cfg.vel_method,
                 window=cfg.sg_window if cfg.sg_window is not None else 201,
@@ -307,25 +191,27 @@ def run_one_config_on_u_cache(
             m2 = t > cfg.tstart
             x, v, t = x[m2], v[m2], t[m2]
 
+            # calculate PSD either with Fourier of Welch
             if cfg.do_fft_analysis:
-                fx, Px = fft_psd_density(t, x)
-                fv, Pv = fft_psd_density(t, v)
+                fx, Px = fetch_data.fft_psd_density(t, x)
+                fv, Pv = fetch_data.fft_psd_density(t, v)
             else:
-                fx, Px = welch_psd_density(
+                fx, Px = fetch_data.welch_psd_density(
                     t, x,
                     nperseg=cfg.welch_nperseg,
                     overlap_frac=cfg.welch_overlap_frac,
                 )
-                fv, Pv = welch_psd_density(
+                fv, Pv = fetch_data.welch_psd_density(
                     t, v,
                     nperseg=cfg.welch_nperseg,
                     overlap_frac=cfg.welch_overlap_frac,
                 )
 
-            # band-limited metrics (for amplitudes/frequencies)
-            x_f, x_A = band_metrics(fx, Px, (cfg.f1, cfg.f2))
-            v_f, v_A = band_metrics(fv, Pv, (cfg.f1, cfg.f2))
+            # Get frequency and amplitude metrics within frequency band
+            x_f, x_A = fetch_data.band_metrics(fx, Px, (cfg.f1, cfg.f2))
+            v_f, v_A = fetch_data.band_metrics(fv, Pv, (cfg.f1, cfg.f2))
 
+            # save frequency and amplitude metrics
             metrics["x_f"].append(x_f)
             metrics["x_A"].append(x_A)
             metrics["v_f"].append(v_f)
@@ -333,42 +219,82 @@ def run_one_config_on_u_cache(
             metrics["v_A_from_x_A"].append(
                 x_A * 2 * np.pi * x_f if np.isfinite(x_A) and np.isfinite(x_f) else np.nan
             )
-            metrics["x_A_wc"].append(worst_case_amplitude(t, x, 800, 1000))
-            metrics["v_A_wc"].append(worst_case_amplitude(t, v, 800, 1000))
+            metrics["x_A_wc"].append(fetch_data.max_excursion_from_mean(t, x, 800, 1000))
+            metrics["v_A_wc"].append(fetch_data.max_excursion_from_mean(t, v, 800, 1000))
 
+            # calcualte CT metrics, if requested
             if do_ct_calcs:
-                Fxh = item["Fxh"]
-                yaw = item["yaw"]
-                tilt = item["tilt"]
+                print("Starting CT Calcs")
+                # trim CT-related channels with the same m2 used for t/x/v
+                Fxh = np.asarray(item["Fxh"], dtype=float)[m2]
+                RtVAvgxh = np.asarray(item["RtVAvgxh"], dtype=float)[m2] 
+                RtFldCt = np.asarray(item["RtFldCt"], dtype=float)[m2]
+                yaw = np.asarray(item["yaw"], dtype=float)[m2]
+                tilt = np.asarray(item["tilt"], dtype=float)[m2]
 
-                # Your CT
-                Ct = compute_ct(Fxh, rho=rho, A=A, Uref=float(U), yaw=yaw, tilt=tilt)
+                bldp1 = np.asarray(item["bldp1"], dtype=float)[m2]
+                bldp2 = np.asarray(item["bldp2"], dtype=float)[m2]
+                bldp3 = np.asarray(item["bldp3"], dtype=float)[m2]
+                rot_speed = np.asarray(item["rot_speed"], dtype=float)[m2]
 
-                # CT' via cache (rounded keys)
-                Ct_p = eval_ctprime_cached_array(
-                    ctp_cache, Ct, yaw, tilt, compute_ct_prime
-                )
+                U_const = float(U) * np.ones_like(v) 
+                Urel = (U_const) * np.cos(yaw) * np.cos(tilt) - v
+                tsr = rot_speed * fetch_data.R / Urel
 
+                # --- CT definitions ---
+                print("Calc CT")
+                Ct = compute_ct(Fxh, Uref=float(U), yaw=yaw, tilt=tilt) # in ground frame
+                Ct_turb = compute_ct(Fxh, Uref=float(U), yaw=yaw, tilt=tilt, Uturb=v) # in turbine frame of reference
+
+                print("Get CT' from Momentum Theory")
+                # --- CT' methods ---
+                # (1) from OpenFAST RtFldCt
+                Ct_p_rtfld = eval_umm_ctprime_cached_array(umm_ctp_cache, RtFldCt, yaw, tilt, compute_umm_ct_prime)
+
+                # # (2) from your turbine-frame CT Ct_turb
+                # Ct_p_ctturb = eval_umm_ctprime_cached_array(umm_ctp_cache, Ct_turb, yaw, tilt, compute_umm_ct_prime)
+
+                # # (3) from BEM
+                # print("Get CT' from BEM")
+                bldp_mean = (bldp1 + bldp2 + bldp3) / 3.0
+                # Ct_p_bem = eval_bem_ctprime_cached_array(bem_ctp_cache, bldp_mean, tsr, yaw, tilt, compute_bem_ct_prime)
+
+                # pooled arrays for summaries
                 ct_all.append(Ct)
-                ctp_all.append(Ct_p)
+                rtfld_all.append(RtFldCt)
+                ctp_all.append(Ct_p_rtfld) # TODO: consider if I want this definition or another definition
 
-                # optional aux series for phase debug plotting:
-                # use displacement x (already trimmed/aligned) to verify cycle/phase ID
-                aux = {"v": v}
+                # save extra arrays for plotting!
+                aux = {
+                    "v": v,
+                    "Fxh": Fxh,
+                    "U_const": U_const,        # NEW: constant U_inf
+                    "Urel": Urel,              # NEW: U_inf - v
+                    "RtVAvgxh": RtVAvgxh,      # NEW: OpenFAST velocity channel
+                    "tsr": tsr,                # rotor-speed panel replacement
+                    "bldp_mean": bldp_mean,
+                    "rot_speed": rot_speed,
+                    "CT_turb": Ct_turb,
+                    "CTp_rtfld": Ct_p_rtfld,
+                    # "CTp_ctturb": Ct_p_ctturb,
+                    # "CTp_bem": Ct_p_bem,
+                }
 
+                # Keep existing analyzer call signature; pass Ct_p_rtfld as canonical ctp
+                output_ctp_def = Ct_p_rtfld  # TODO: consider if I want this definition or another definition
                 seed_row, phase_rows, phase_debug = analyze_ct_ctprime_for_seed(
                     case_name=case_name,
                     t=t,
-                    v=v,       # phase basis = velocity
+                    v=v,
                     ct=Ct,
-                    ctp=Ct_p,
+                    ctp=output_ctp_def,
                     f_est=v_f,
                     U=U, Hs=Hs, Tp=Tp,
                     n_bins=getattr(cfg, "phase_bins", 10),
-                    # min_cycles_for_phase=getattr(cfg, "min_cycles_for_phase", 8),
-                    # prominence_scale=getattr(cfg, "peakprominence_scale", 0.25),
-                    # min_sep_frac=getattr(cfg, "peakmin_separation_frac", 0.5),
-                    # period_tol_frac=getattr(cfg, "cycle_period_tol_frac", 0.35),
+                    min_cycles_for_phase=getattr(cfg, "min_cycles_for_phase", 8),
+                    min_excursion_std=getattr(cfg, "min_excursion_std", 0.25),
+                    period_tol_frac=getattr(cfg, "period_tol_frac", 0.25),
+                    trough_midpoint_tol_frac=getattr(cfg, "trough_midpoint_tol_frac", 0.2),
                     aux_series=aux,
                     return_phase_debug=getattr(cfg, "save_phase_debug", False),
                 )
@@ -376,10 +302,67 @@ def run_one_config_on_u_cache(
                 ct_seed_rows.append(seed_row)
                 ct_phase_rows.extend(phase_rows)
 
+                # save_phase_debug = True
                 if getattr(cfg, "save_phase_debug", False) and phase_debug is not None:
                     sea_key = (float(U), float(Hs), float(Tp))
                     trace_payload[sea_key].setdefault("phase_debug", [])
                     trace_payload[sea_key]["phase_debug"].append((case_name, phase_debug))
+
+                # # Slideshow-friendly style
+                # TITLE_SIZE = 30
+                # LABEL_SIZE = 24
+                # TICK_SIZE = 20
+                # LEGEND_SIZE = 18
+                # LINE_WIDTH = 2.8
+                # FIGSIZE = (12, 4)
+
+                # plt.rcParams.update({
+                #     "axes.titlesize": 30,
+                #     "axes.labelsize": 24,
+                #     "xtick.labelsize": 20,
+                #     "ytick.labelsize": 18,
+                #     "legend.fontsize": 2.8,
+                #     "figure.dpi": 120,
+                # })
+
+                # # Save settings
+                # save_dir = "figures_slideshow"
+                # os.makedirs(save_dir, exist_ok=True)
+                # SAVE_DPI = 300
+                # SAVE_BBOX = "tight"
+
+                # # 1) x vs t
+                # fig1, ax1 = plt.subplots(figsize=FIGSIZE)
+                # ax1.plot(t, x, lw=LINE_WIDTH, color="tab:blue")
+                # # ax1.set_title("x vs t")
+                # ax1.set_xlabel("Time [s]")
+                # ax1.set_ylabel("Displacement [m]")
+                # ax1.grid(True, alpha=0.3)
+                # fig1.tight_layout()
+                # fig1.savefig(os.path.join(save_dir, "x_vs_t.png"), dpi=SAVE_DPI, bbox_inches=SAVE_BBOX)
+
+                # # 2) v vs t
+                # fig2, ax2 = plt.subplots(figsize=FIGSIZE)
+                # ax2.plot(t, v, lw=LINE_WIDTH, color="tab:orange")
+                # # ax2.set_title("v vs t")
+                # ax2.set_xlabel("Time [s]")
+                # ax2.set_ylabel("Velocity [m/s]")
+                # ax2.grid(True, alpha=0.3)
+                # fig2.tight_layout()
+                # fig2.savefig(os.path.join(save_dir, "v_vs_t.png"), dpi=SAVE_DPI, bbox_inches=SAVE_BBOX)
+
+                # # 3) CT and CT' vs t on same axis
+                # fig3, ax3 = plt.subplots(figsize=FIGSIZE)
+                # ax3.plot(t, Ct, lw=LINE_WIDTH, color="tab:green", label="CT")
+                # ax3.plot(t, Ct_p_rtfld, lw=LINE_WIDTH, color="tab:red", linestyle="--", label="CT'")
+                # # ax3.set_title("CT and CT' vs t")
+                # ax3.set_xlabel("Time [s]")
+                # ax3.set_ylabel("Thrust Coefficients [-]")
+                # ax3.grid(True, alpha=0.3)
+                # ax3.legend(loc="upper right", frameon=True, fontsize=24)
+                # fig3.tight_layout()
+                # fig3.savefig(os.path.join(save_dir, "CT_and_CTp_vs_t.png"), dpi=SAVE_DPI, bbox_inches=SAVE_BBOX)
+
 
             if collect_traces:
                 sea_key = (float(U), float(Hs), float(Tp))
@@ -413,20 +396,22 @@ def run_one_config_on_u_cache(
             "x_A_wc_ens": "x_A_wc",
             "v_A_wc_ens": "v_A_wc",
         }.items():
-            mu, sd, _ = nanmean_std(metrics[src])
+            mu, sd, _ = fetch_data.nanmean_std(metrics[src])
             row_out[out_col + "_mean"] = mu
             row_out[out_col + "_std"] = sd
         summary_rows.append(row_out)
 
         # existing pooled CT summary
         if do_ct_calcs:
-            ct_mean, ct_std, ct_n = pooled_nanmean_std(ct_all)
-            ctp_mean, ctp_std, ctp_n = pooled_nanmean_std(ctp_all)
+            ct_mean, ct_std, ct_n = fetch_data.pooled_nanmean_std(ct_all)
+            ctp_mean, ctp_std, ctp_n = fetch_data.pooled_nanmean_std(ctp_all)
+            rtfld_mean, rtfld_std, rtfld_n = fetch_data.pooled_nanmean_std(rtfld_all)
 
             ct_rows.append({
                 "HWindSpeed": U, "WaveHs": Hs, "WaveTp": Tp, "n_seeds": n_used,
                 "CT_ens_mean": ct_mean, "CT_ens_std": ct_std, "CT_ens_n": ct_n,
                 "CTp_ens_mean": ctp_mean, "CTp_ens_std": ctp_std, "CTp_ens_n": ctp_n,
+                "RtFldCt_ens_mean": rtfld_mean, "RtFldCt_ens_std": rtfld_std, "RtFldCt_ens_n": rtfld_n,
             })
 
     summary_df = pd.DataFrame(summary_rows)
@@ -434,20 +419,16 @@ def run_one_config_on_u_cache(
     ct_seed_df = pd.DataFrame(ct_seed_rows)
     ct_phase_df = pd.DataFrame(ct_phase_rows)
 
-    print(f"CT' cache size={len(ctp_cache._cache)} hits={ctp_cache.hits} misses={ctp_cache.misses}")
+    if do_ct_calcs and umm_ctp_cache is not None:
+        print(f"CT' cache size={len(umm_ctp_cache._cache)} hits={umm_ctp_cache.hits} misses={umm_ctp_cache.misses}")
+        if bem_ctp_cache is not None:
+            print(f"BEM CT' cache size={len(bem_ctp_cache._cache)} hits={bem_ctp_cache.hits} misses={bem_ctp_cache.misses}")
+    else:
+        print("CT calcs disabled; skipping CT' cache stats.")
 
     return summary_df, ct_df, dict(trace_payload), ct_seed_df, ct_phase_df
 
-def merge_trace_payloads(payload_list):
-    merged = defaultdict(lambda: {"psd": [], "savgol_vel": [], "phase_debug": []})
-    for p in payload_list:
-        for k, d in p.items():
-            merged[k]["psd"].extend(d.get("psd", []))
-            merged[k]["savgol_vel"].extend(d.get("savgol_vel", []))
-            merged[k]["phase_debug"].extend(d.get("phase_debug", []))
-    return dict(merged)
-
-def process_one_u(U, cases_u, default_cfg, do_ct_calcs, collect_traces = False):
+def process_one_u(U, cases_u, default_cfg, do_ct_calcs, collect_traces = False, model_Ct = None, model_BEM = None):
     print(f"[Worker] U={U}, n_cases={len(cases_u)}")
 
     u_cache = preload_cases_for_u(
@@ -457,151 +438,54 @@ def process_one_u(U, cases_u, default_cfg, do_ct_calcs, collect_traces = False):
         do_ct_calcs=do_ct_calcs,
     )
 
+    if do_ct_calcs and (model_Ct is None or model_BEM is None):
+        cache_dir = Path("cache")
+        cache_dir.mkdir(exist_ok=True, parents=True)
+        cache_file = cache_dir / "lut.csv"
+        lut_model = UnifiedMomentumLUT(
+            cache_fn=cache_file,
+            regenerate=False, # made in main, so won't regenerate
+        )
+        model_BEM = BEM(rotor=IEA15MW(), momentum_model=lut_model, geometry=BEMGeometry(Nr=10, Ntheta=20))
+        model_Ct = UMM.ThrustBasedUnified()
+
     sdf, cdf, traces, ct_seed_df, ct_phase_df  = run_one_config_on_u_cache(
         cases_u=cases_u,
         u_cache=u_cache,
         cfg=default_cfg,
         do_ct_calcs=do_ct_calcs,
         collect_traces=collect_traces,
+        model_Ct = model_Ct,
+        model_BEM = model_BEM,
     )
 
     ct_seed_ens_df = reduce_ct_seed_ensemble(ct_seed_df)
     ct_phase_ens_df = reduce_ct_phase_ensemble(ct_phase_df)
-
     del u_cache
     return U, sdf, cdf, traces, ct_seed_ens_df, ct_phase_ens_df
-
-
-def plot_psd_by_seastate(trace_payload, outdir, mode="mean", xlim=(1e-2, 10.0), include_vel_in_plot=False):
-    os.makedirs(outdir, exist_ok=True)
-
-    for sea_key, d in trace_payload.items():
-        psd_curves = d.get("psd", [])
-        if len(psd_curves) == 0:
-            continue
-
-        U, Hs, Tp = sea_key
-
-        if include_vel_in_plot:
-            fig, (ax0, ax1) = plt.subplots(2, 1, figsize=(8, 7), sharex=False)
-        else:
-            fig, ax1 = plt.subplots(1, 1, figsize=(8, 5))
-            ax0 = None
-
-        # ---------- top panel: velocity (optional) ----------
-        if include_vel_in_plot:
-            vel_curves = d.get("savgol_vel", [])
-            clean_vel = []
-            for case_name, t, v in vel_curves:
-                t = np.asarray(t, float); v = np.asarray(v, float)
-                m = np.isfinite(t) & np.isfinite(v)
-                if np.sum(m) >= 2:
-                    clean_vel.append((case_name, t[m], v[m]))
-
-            if mode == "seed":
-                for case_name, t, v in clean_vel:
-                    ax0.plot(t, v, lw=1.0, alpha=0.8, label=case_name)
-
-            elif mode == "mean" and len(clean_vel) > 0:
-                tmin = max(np.min(t) for _, t, _ in clean_vel)
-                tmax = min(np.max(t) for _, t, _ in clean_vel)
-                if tmax > tmin:
-                    tg = np.linspace(tmin, tmax, 1500)
-                    V = []
-                    for _, t, v in clean_vel:
-                        idx = np.argsort(t)
-                        tu, iu = np.unique(t[idx], return_index=True)
-                        vu = v[idx][iu]
-                        if len(tu) >= 2:
-                            V.append(np.interp(tg, tu, vu))
-                    if len(V) > 0:
-                        V = np.vstack(V)
-                        vm = np.nanmean(V, axis=0)
-                        vs = np.nanstd(V, axis=0, ddof=1) if V.shape[0] > 1 else np.zeros_like(vm)
-                        ax0.plot(tg, vm, lw=2, label=f"Mean vel (n={V.shape[0]})")
-                        ax0.fill_between(tg, vm - vs, vm + vs, alpha=0.25, label="±1 std")
-
-            ax0.set_ylabel("Velocity [m/s]")
-            ax0.set_title(f"U={U}, Hs={Hs}, Tp={Tp}")
-            ax0.grid(True, alpha=0.3)
-            if mode == "seed" and len(clean_vel) <= 12 and len(clean_vel) > 0:
-                ax0.legend(fontsize=7, ncol=2)
-            elif mode == "mean":
-                ax0.legend()
-
-        # ---------- bottom/only panel: PSD ----------
-        clean_psd = []
-        for case_name, f, p in psd_curves:
-            f = np.asarray(f, float); p = np.asarray(p, float)
-            m = np.isfinite(f) & np.isfinite(p) & (f > 0) & (p > 0)
-            if np.sum(m) >= 2:
-                clean_psd.append((case_name, f[m], p[m]))
-        if not clean_psd:
-            plt.close(fig)
-            continue
-
-        if mode == "seed":
-            fmax_seen = 0.0
-            for case_name, f, p in clean_psd:
-                fmax_seen = max(fmax_seen, float(np.max(f)))
-                ax1.plot(f, p, lw=1.0, alpha=0.8, label=case_name)
-            n_used = len(clean_psd)
-
-        elif mode == "mean":
-            f0 = clean_psd[0][1]
-            P = []
-            for _, f, p in clean_psd:
-                if len(f) == len(f0) and np.allclose(f, f0, atol=1e-12, rtol=0):
-                    P.append(p)
-            if len(P) == 0:
-                plt.close(fig)
-                continue
-            P = np.vstack(P)
-            pm = np.nanmean(P, axis=0)
-            ps = np.nanstd(P, axis=0, ddof=1) if P.shape[0] > 1 else np.zeros_like(pm)
-            ax1.plot(f0, pm, lw=2, label=f"Mean PSD (n={P.shape[0]})")
-            ax1.fill_between(f0, np.maximum(pm - ps, 1e-16), pm + ps, alpha=0.25, label="±1 std")
-            fmax_seen = float(np.max(f0))
-            n_used = P.shape[0]
-        else:
-            plt.close(fig)
-            raise ValueError("mode must be 'mean' or 'seed'")
-
-        ax1.set_xscale("log")
-        ax1.set_yscale("log")
-        ax1.set_xlabel("Frequency [Hz]")
-        ax1.set_ylabel("PSD [m²/Hz]")
-        ax1.grid(True, which="both", alpha=0.3)
-
-        xmin, xmax_req = xlim
-        ax1.set_xlim(xmin, min(xmax_req, fmax_seen) if fmax_seen > xmin else xmax_req)
-
-        if mode == "seed" and n_used <= 12:
-            ax1.legend(fontsize=7, ncol=2)
-        if mode == "mean":
-            ax1.legend()
-
-        if include_vel_in_plot:
-            fig.suptitle(f"Velocity + PSD ({mode})", y=0.98)
-        else:
-            ax1.set_title(f"PSD ({mode}) U={U}, Hs={Hs}, Tp={Tp}, n={n_used}")
-
-        fig.tight_layout()
-        fig.savefig(os.path.join(outdir, f"PSD_{mode}_U{U:.2f}_Hs{Hs:.2f}_Tp{Tp:.2f}.png"), dpi=170)
-        plt.close(fig)
-
 
 if __name__ == "__main__":
     outdir = "psd_values_fast"
     os.makedirs(outdir, exist_ok=True)
 
-    n_jobs = 8
+    n_jobs = 1
 
     start = time.time()
 
     # You can set this True for CT-enabled run
     do_ct_calcs = True
-    collect_traces = False
+    collect_traces = True
+
+    if do_ct_calcs:
+        cache_dir = Path("cache")
+        cache_dir.mkdir(exist_ok=True, parents=True)
+        cache_file = cache_dir / "lut.csv"
+        lut_model = UnifiedMomentumLUT(
+            cache_fn=cache_file,
+            regenerate=False,
+            LUT_Cts=np.linspace(-0.5,1.5,40),
+            LUT_yaws=np.linspace(0.0,40.1,40),
+        )
 
     default_cfg = AnalysisCfg(
         detrend=False,
@@ -616,20 +500,19 @@ if __name__ == "__main__":
         f2=1,
         psd_plot_mode="mean",
         include_vel_in_plot=False,
-        ct_cache_decimals = 4,
-        save_phase_debug = False
+        ct_cache_decimals = 3,
+        save_phase_debug = True
     )
-
-    # cfg2 = replace(default_cfg, sg_window=401, sg_poly=5)
-    # cfg3 = replace(default_cfg, vel_method="gradient", sg_window=None, sg_poly=None)
-
+    default_cfg = replace(default_cfg, do_fft_analysis = False, phase_plot_mode = "cycles", tstart = 700, welch_nperseg = 6000) # testing for transients
 
     cases = fetch_data.get_cases()
     cases_f = cases[
-        (cases["WaveHs"] > 1.0) &
-        (cases["WaveTp"] > 4.0) #&
-        # (cases["HWindSpeed"] == 12.0)
+        (cases["WaveHs"] == 5) &#> 1) &
+        (cases["WaveTp"] == 8) &#> 4) &
+        (cases["HWindSpeed"] == 10) #&
+        # (cases["RandSeed1"] == 54)
     ]
+    print(cases_f["RandSeed1"])
 
     if cases_f.empty:
         raise RuntimeError("No cases after filtering.")
@@ -644,7 +527,6 @@ if __name__ == "__main__":
     tasks = [(U, cases_f[cases_f["HWindSpeed"] == U].copy()) for U in U_values]
 
     # conservative worker count for memory-heavy workloads
-    # n_jobs = min(len(tasks), max(1, (os.cpu_count() or 2) - 1))
     print(f"Running {len(tasks)} U-slices with n_jobs={n_jobs}")
 
     # loky = robust process-based backend (default)
@@ -684,7 +566,7 @@ if __name__ == "__main__":
 
     # Merge traces across workers
     if collect_traces:
-        trace_merged = merge_trace_payloads(all_trace_payloads)
+        trace_merged = fetch_data.merge_trace_payloads(all_trace_payloads)
 
         if do_ct_calcs and default_cfg.save_phase_debug:
             phase_debug_file = os.path.join(outdir, "phase_debug_traces.pkl")
@@ -727,11 +609,11 @@ if __name__ == "__main__":
         # Plot one averaged PSD per sea-state
         plot_mode = default_cfg.psd_plot_mode  # "mean" or "seed"
         save_path = os.path.join(outdir, f"psd_{plot_mode}_by_seastate")
-        plot_psd_by_seastate(
+        plot_fast.plot_psd_by_seastate(
             trace_merged,
             outdir=os.path.join(outdir, f"psd_{plot_mode}_by_seastate"),
             mode=plot_mode,
-            xlim=(1e-2, 10.0),
+            xlim=(0.05, 10.0),
             include_vel_in_plot = default_cfg.include_vel_in_plot
 
         )
@@ -742,6 +624,13 @@ if __name__ == "__main__":
                 trace_merged,
                 outdir=os.path.join(outdir, "phase_debug_plots"),
                 max_cases=72
+            )
+            save_phase_debug_plots_controller(
+                trace_merged,
+                outdir=os.path.join(outdir, "phase_debug_plots_controller"),
+                max_cases=72,
+                phase_plot_mode=default_cfg.phase_plot_mode,
+                cycle_cmap=default_cfg.phase_cycle_cmap,
             )
     end = time.time()
     print(end - start)

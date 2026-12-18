@@ -5,7 +5,7 @@ import pandas as pd
 import fetch_data
 
 # IMPORTANT: replace with your module
-from analyze_2 import run_analysis
+from SimsKestral.old.analyze_2 import run_analysis
 
 
 # -----------------------------

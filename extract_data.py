@@ -21,10 +21,6 @@ def export_single_case_from_cases_df(
     case_name = row["case_name"]
     Uref = float(row["HWindSpeed"])
 
-    rho = 1.225
-    D = 240.0
-    A = np.pi * (D ** 2) / 4.0
-
     file = os.path.join(fetch_data.DATA_PATH, "outfiles", f"{case_name}.out")
     data = fetch_data.load_outfile(file)
 
@@ -49,7 +45,7 @@ def export_single_case_from_cases_df(
 
     if non_dim:
         print(v_f)
-        v_f = v_f * D / Uref
+        v_f = v_f * fetch_data.D / Uref
         v_A = v_A / Uref
 
     model_Ct = UMM.ThrustBasedUnified()
@@ -59,16 +55,16 @@ def export_single_case_from_cases_df(
     yaw = np.deg2rad(data["PtfmYaw"].to_numpy(dtype=float)[m])
     tilt = np.deg2rad(data["PtfmPitch"].to_numpy(dtype=float)[m])
 
-    Ct = af.compute_ct(Fxh, rho=rho, A=A, Uref=Uref, yaw=yaw, tilt=tilt)
-    Ct_p = af.compute_ct_prime(model_Ct, Ct_ref, yaw, tilt)
+    Ct = af.compute_ct(Fxh, rho=fetch_data.RHO, A=fetch_data.A, Uref=Uref, yaw=yaw, tilt=tilt)
+    Ct_p = af.compute_umm_ct_prime(model_Ct, Ct_ref, yaw, tilt)
 
     mean_Ct = float(np.nanmean(Ct))
     mean_Ct_p = float(np.nanmean(Ct_p))
 
     if non_dim:
-        x = x / D
+        x = x / fetch_data.D
         v = v / Uref
-        t = t * Uref / D
+        t = t * Uref / fetch_data.D
 
     n = min(len(t), len(x), len(v), len(Ct), len(Ct_p))
 

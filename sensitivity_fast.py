@@ -11,6 +11,8 @@ from analysis_fast import (
     AnalysisCfg,               # new dataclass
     preload_cases_for_u,
     run_one_config_on_u_cache,
+)
+from fetch_data import (
     merge_trace_payloads,
 )
 
